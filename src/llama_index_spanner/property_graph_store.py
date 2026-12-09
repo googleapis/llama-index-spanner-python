@@ -14,6 +14,8 @@
 
 import itertools
 import json
+import math
+import numbers
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from google.cloud import spanner  # type: ignore
@@ -141,6 +143,10 @@ def update_condition(
 
     if properties:
         for i, prop in enumerate(properties):
+            if not isinstance(prop, str):
+                raise ValueError(
+                    f"Property key must be a string, got {type(prop).__name__}."
+                )
             prefixed_prop = property_prefix + prop
             if (
                 prefixed_prop not in schema.node_properties
@@ -149,15 +155,18 @@ def update_condition(
                 return False
             inner_cond = []
             if prefixed_prop in schema.node_properties:
+                prop_ident = GraphDocumentUtility.to_identifier(prefixed_prop)
                 inner_cond.append(
-                    f"(PROPERTY_EXISTS(n, {prefixed_prop}) AND"
-                    f" n.{prefixed_prop} = @property_{i})"
+                    f"(PROPERTY_EXISTS(n, {prop_ident}) AND"
+                    f" n.{prop_ident} = @property_{i})"
                 )
                 params[f"property_{i}"] = properties[prop]
             if schema.use_flexible_schema:
                 inner_cond.append(
-                    f"JSON_VALUE(n.{property_field}.{prop}) = @property_str_{i}"
+                    f"JSON_VALUE(n.{property_field}[@property_key_{i}])"
+                    f" = @property_str_{i}"
                 )
+                params[f"property_key_{i}"] = prop
                 params[f"property_str_{i}"] = str(properties[prop])
             cond.append(
                 f"""(
@@ -180,9 +189,50 @@ def update_condition(
     return True
 
 
+_SAFE_COMPARISON_OPERATORS: Dict[str, str] = {
+    "==": "=",
+    "!=": "<>",
+    ">": ">",
+    ">=": ">=",
+    "<": "<",
+    "<=": "<=",
+}
+
+_SAFE_FILTER_CONDITIONS: Dict[str, str] = {
+    "and": "AND",
+    "or": "OR",
+}
+
+
 def convert_operator(operator: str) -> str:
-    mapping = {"==": "=", "!=": "<>", "nin": "in"}
-    return mapping.get(operator, operator)
+    if not isinstance(operator, str) or operator not in _SAFE_COMPARISON_OPERATORS:
+        raise ValueError(f"Unsupported filter operator: {operator!r}")
+    return _SAFE_COMPARISON_OPERATORS[operator]
+
+
+def _validate_query_embedding(embedding: Any) -> List[float]:
+    if isinstance(embedding, (str, bytes, dict)):
+        raise ValueError("query_embedding must be a sequence of finite real numbers.")
+    try:
+        elements = list(embedding)
+    except TypeError as exc:
+        raise ValueError(
+            "query_embedding must be a sequence of finite real numbers."
+        ) from exc
+
+    validated: List[float] = []
+    for value in elements:
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            raise ValueError(
+                f"query_embedding elements must be finite real numbers, got {value!r}."
+            )
+        float_value = float(value)
+        if not math.isfinite(float_value):
+            raise ValueError(
+                f"query_embedding elements must be finite real numbers, got {value!r}."
+            )
+        validated.append(float_value)
+    return validated
 
 
 USER_AGENT_GRAPH_STORE = "llama-index-spanner-python:graphstore/" + __version__
@@ -480,6 +530,10 @@ class SpannerPropertyGraphStore(PropertyGraphStore):
         Returns:
           A list of Triplets.
         """
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
+            raise ValueError(f"depth must be a positive integer, got {depth!r}")
+        validated_depth = int(depth)
+
         if not self.schema.graph_exists:
             return []
 
@@ -497,7 +551,7 @@ class SpannerPropertyGraphStore(PropertyGraphStore):
             params["ignore_rels"] = ignore_rels
 
         data = self.structured_query(
-            f"""MATCH p = TRAIL (n)-[r {edge_cond}]-{{1,{depth}}}()
+            f"""MATCH p = TRAIL (n)-[r {edge_cond}]-{{1,{validated_depth:d}}}()
           WHERE n.id IN UNNEST(@ids)
           RETURN to_json(p) as json_path
           LIMIT @limit
@@ -675,8 +729,12 @@ class SpannerPropertyGraphStore(PropertyGraphStore):
         if not self.schema.graph_exists or query.query_embedding is None:
             return ([], [])
 
+        query_embedding = _validate_query_embedding(query.query_embedding)
+        if not query_embedding:
+            return ([], [])
+
         query_condition = "1 = 1"
-        params = {}
+        params: Dict[str, Any] = {}
         property_field = ElementSchema.DYNAMIC_PROPERTY_COLUMN_NAME
         property_prefix = ElementSchema.PROPERTY_PREFIX
 
@@ -688,6 +746,17 @@ class SpannerPropertyGraphStore(PropertyGraphStore):
                 ):  # doesn't support nested MetadataFilters
                     continue
 
+                if not isinstance(query_filter.key, str):
+                    raise ValueError(
+                        "Filter key must be a string, got "
+                        f"{type(query_filter.key).__name__}."
+                    )
+
+                raw_operator = getattr(
+                    query_filter.operator, "value", query_filter.operator
+                )
+                operator = convert_operator(raw_operator)
+
                 if (
                     query_filter.key not in self.schema.node_properties
                     and (property_prefix + query_filter.key)
@@ -697,31 +766,32 @@ class SpannerPropertyGraphStore(PropertyGraphStore):
                     return ([], [])
 
                 inner_cond = []
-                prefix = "NOT" if query_filter.operator.value in ["nin"] else ""
-                operator = convert_operator(query_filter.operator.value)
 
                 if query_filter.key in self.schema.node_properties:
+                    key_ident = GraphDocumentUtility.to_identifier(query_filter.key)
                     inner_cond.append(
-                        f"(PROPERTY_EXISTS(n, {query_filter.key}) AND"
-                        f" {prefix} n.{query_filter.key} {operator} @property_{i})"
+                        f"(PROPERTY_EXISTS(n, {key_ident}) AND"
+                        f" n.{key_ident} {operator} @property_{i})"
                     )
                     params[f"property_{i}"] = query_filter.value
                 elif (
                     property_prefix + query_filter.key
                 ) in self.schema.node_properties:
+                    prefixed_ident = GraphDocumentUtility.to_identifier(
+                        property_prefix + query_filter.key
+                    )
                     inner_cond.append(
-                        f"(PROPERTY_EXISTS(n, {property_prefix+query_filter.key}) AND"
-                        f" {prefix} n.{property_prefix+query_filter.key} {operator}"
+                        f"(PROPERTY_EXISTS(n, {prefixed_ident}) AND"
+                        f" n.{prefixed_ident} {operator}"
                         f" @property_{i})"
                     )
                     params[f"property_{i}"] = query_filter.value
-                if (
-                    self.schema.use_flexible_schema
-                ):  # operator other than `=` won't work with flexible schema.
+                if self.schema.use_flexible_schema:
                     inner_cond.append(
-                        f"({prefix} JSON_VALUE(n.{property_field}.{query_filter.key})"
+                        f"(JSON_VALUE(n.{property_field}[@property_key_{i}])"
                         f" {operator} @property_str_{i})"
                     )
+                    params[f"property_key_{i}"] = query_filter.key
                     params[f"property_str_{i}"] = str(query_filter.value)
                 cond.append(
                     f"""(
@@ -729,12 +799,22 @@ class SpannerPropertyGraphStore(PropertyGraphStore):
             )"""
                 )
             if cond:
-                operator = (
+                raw_condition = (
                     "and"
                     if query.filters.condition is None
-                    else query.filters.condition.value
+                    else getattr(
+                        query.filters.condition, "value", query.filters.condition
+                    )
                 )
-                query_condition = f" {operator} ".join(cond)
+                if (
+                    not isinstance(raw_condition, str)
+                    or raw_condition.lower() not in _SAFE_FILTER_CONDITIONS
+                ):
+                    raise ValueError(
+                        f"Unsupported filter condition: {query.filters.condition!r}"
+                    )
+                combinator = _SAFE_FILTER_CONDITIONS[raw_condition.lower()]
+                query_condition = f" {combinator} ".join(cond)
 
         embedding_field = ElementSchema.NODE_EMBEDDING_COLUMN_NAME
         label_expr = (
@@ -757,7 +837,7 @@ class SpannerPropertyGraphStore(PropertyGraphStore):
             AND {chunk_nodes_filter}
             AND ({query_condition})
         WITH n, 
-            1-COSINE_DISTANCE(n.{embedding_field}, ARRAY[{",".join(map(str, query.query_embedding))}]) AS score
+            1-COSINE_DISTANCE(n.{embedding_field}, @query_embedding) AS score
         ORDER BY score DESC 
         LIMIT @limit
         RETURN 
@@ -766,8 +846,9 @@ class SpannerPropertyGraphStore(PropertyGraphStore):
             score
         """,
             param_map={
-                "dimension": len(query.query_embedding),
+                "dimension": len(query_embedding),
                 "limit": query.similarity_top_k,
+                "query_embedding": query_embedding,
                 **params,
             },
         )
@@ -793,9 +874,8 @@ class SpannerPropertyGraphStore(PropertyGraphStore):
             of rows.
         """
         results = self.impl.query(
-            SpannerGraphSchema.GRAPH_INFORMATION_SCHEMA_QUERY_TEMPLATE.format(
-                self.schema.graph_name
-            )
+            SpannerGraphSchema.GRAPH_INFORMATION_SCHEMA_QUERY_TEMPLATE,
+            {"graph_name": self.schema.graph_name},
         )
         if not results:
             return

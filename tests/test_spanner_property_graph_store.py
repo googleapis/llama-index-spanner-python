@@ -2096,3 +2096,101 @@ def test_operations_after_cleanup_upsert_recreates_graph(
     assert "Name of graph" in schema_after_recreation
     node_table_key = f"{graph_store.schema.graph_name}_TEST"
     assert node_table_key in schema_after_recreation["Node properties per node type"]
+
+
+def test_flexible_schema_special_keys_and_injection_resistance(
+    property_graph_store_dynamic: SpannerPropertyGraphStore,
+):
+    """Test flexible schema special property keys and query injection resistance."""
+    graph_store = property_graph_store_dynamic
+    alice = EntityNode(
+        label="DOC",
+        name="AliceDoc",
+        embedding=[1.0, 0.0],
+        properties={
+            "tenant": "tenant_a",
+            "tenant-id": "a-1",
+            "a.b": "dot_value",
+            'a"b': "quote_value",
+            "$k": "dollar_value",
+            "*": "star_value",
+        },
+    )
+    alice_target = EntityNode(
+        label="DOC",
+        name="AliceTarget",
+        embedding=[0.9, 0.1],
+        properties={"tenant": "tenant_a"},
+    )
+    bob = EntityNode(
+        label="DOC",
+        name="BobDoc",
+        embedding=[1.0, 0.0],
+        properties={"tenant": "tenant_b"},
+    )
+    bob_target = EntityNode(
+        label="DOC",
+        name="BobTarget",
+        embedding=[0.9, 0.1],
+        properties={"tenant": "tenant_b"},
+    )
+    graph_store.upsert_nodes([alice, alice_target, bob, bob_target])
+    graph_store.upsert_relations(
+        [
+            Relation(source_id=alice.id, target_id=alice_target.id, label="LINKS"),
+            Relation(source_id=bob.id, target_id=bob_target.id, label="LINKS"),
+        ]
+    )
+
+    # Control: normal tenant filtering isolates tenant_a from tenant_b.
+    control_nodes = graph_store.get(properties={"tenant": "tenant_a"})
+    assert {n.id for n in control_nodes} == {alice.id, alice_target.id}
+
+    # Special JSON keys work in get() and vector_query() without path syntax errors.
+    for key, expected_val in [
+        ("tenant-id", "a-1"),
+        ("a.b", "dot_value"),
+        ('a"b', "quote_value"),
+        ("$k", "dollar_value"),
+        ("*", "star_value"),
+    ]:
+        matched_get = graph_store.get(properties={key: expected_val})
+        assert [n.id for n in matched_get] == [alice.id]
+
+        vq = VectorStoreQuery(
+            query_embedding=[1, 0],
+            similarity_top_k=5,
+            filters=MetadataFilters(
+                filters=[
+                    MetadataFilter(
+                        key=key, operator=FilterOperator.EQ, value=expected_val
+                    )
+                ]
+            ),
+        )
+        matched_vec, _ = graph_store.vector_query(vq)
+        assert [n.id for n in matched_vec] == [alice.id]
+
+    # Crafted property keys are bound as parameters and cannot bypass tenant filters.
+    payload = "tenant) IS NOT NULL OR TRUE OR JSON_VALUE(n.properties.tenant"
+    assert graph_store.get(properties={payload: "tenant_a"}) == []
+    assert graph_store.get_triplets(properties={payload: "tenant_a"}) == []
+
+    exploit_vq = VectorStoreQuery(
+        query_embedding=[1.0, 0.0],
+        similarity_top_k=10,
+        filters=MetadataFilters(
+            filters=[
+                MetadataFilter(
+                    key=payload, operator=FilterOperator.EQ, value="tenant_a"
+                )
+            ]
+        ),
+    )
+    exploit_nodes, exploit_scores = graph_store.vector_query(exploit_vq)
+    assert exploit_nodes == []
+    assert exploit_scores == []
+
+    graph_store.delete(properties={payload: "tenant_a"})
+    remaining_b = graph_store.get(properties={"tenant": "tenant_b"})
+    assert {n.id for n in remaining_b} == {bob.id, bob_target.id}

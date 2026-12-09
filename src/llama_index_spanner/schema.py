@@ -724,7 +724,7 @@ class SpannerGraphSchema(object):
     GRAPH_INFORMATION_SCHEMA_QUERY_TEMPLATE = """
     SELECT property_graph_metadata_json
     FROM INFORMATION_SCHEMA.PROPERTY_GRAPHS
-    WHERE property_graph_name = '{}'
+    WHERE property_graph_name = @graph_name
   """
 
     def __init__(
