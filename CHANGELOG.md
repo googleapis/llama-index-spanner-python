@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.7](https://github.com/googleapis/llama-index-spanner-python/compare/v0.1.6...v0.1.7) (2026-12-10)
+
+
+### Bug Fixes
+
+* Parameterize flexible property keys and allowlist filter operators ([#50](https://github.com/googleapis/llama-index-spanner-python/issues/50)) ([c305842](https://github.com/googleapis/llama-index-spanner-python/commit/c305842e2b67090daea970c836e5e6dd14b25ce4))
+
 ## [0.1.6](https://github.com/googleapis/llama-index-spanner-python/compare/v0.1.5...v0.1.6) (2026-11-16)
 
 
